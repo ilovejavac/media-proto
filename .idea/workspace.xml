@@ -4,10 +4,7 @@
     <option name="autoReloadType" value="SELECTIVE" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="1d54e7ef-e9ec-49ed-8378-a0bcbfd5af39" name="Changes" comment="">
-      <change afterPath="$PROJECT_DIR$/persistence.proto" afterDir="false" />
-      <change afterPath="$PROJECT_DIR$/session_lock.proto" afterDir="false" />
-    </list>
+    <list default="true" id="1d54e7ef-e9ec-49ed-8378-a0bcbfd5af39" name="Changes" comment="" />
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -73,5 +70,16 @@
       <updated>1759116798323</updated>
     </task>
     <servers />
+  </component>
+  <component name="Vcs.Log.Tabs.Properties">
+    <option name="TAB_STATES">
+      <map>
+        <entry key="MAIN">
+          <value>
+            <State />
+          </value>
+        </entry>
+      </map>
+    </option>
   </component>
 </project>
