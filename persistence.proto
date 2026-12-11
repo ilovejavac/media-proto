@@ -6,15 +6,19 @@ option java_multiple_files = true;
 option java_package = "com.centlu.agentcore.persistence.v1";
 option java_outer_classname = "PersistenceProto";
 
-// Durable UTF-8 key-value/append storage service backing @centlu/agent-core's `Persistence` interface.
+// UTF-8 key-value/append storage services backing @centlu/agent-core's `Persistence` interface.
+// `PersistenceService` and `CachePersistenceService` share the same RPC contract and messages.
+// They let one gRPC channel address a durable store and a cache through separate service stubs.
 //
 // Contract highlights for Kotlin / Go server implementations:
-// 1. Keys are case-sensitive UTF-8 logical identifiers (e.g. "rollout-<id>.jsonl", "pending/<id>.jsonl", "life/active.json").
-// 2. Every committed Write and non-empty Append MUST produce a strictly new `version` string (no ABA reuse).
-// 3. Monotonic fencing: for `scope = fence_key ?? key`, let H be the highest accepted `fencing_token` (0 if none).
+// 1. Keys are case-sensitive UTF-8 logical identifiers (e.g. "sessions/rollout-<id>.jsonl", "pending/<id>.jsonl", "life/active.json").
+// 2. Configure each service implementation with its intended backend. A deployment commonly maps history and pending
+//    to PersistenceService and active-session liveness to CachePersistenceService.
+// 3. Every committed Write and non-empty Append MUST produce a strictly new `version` string (no ABA reuse).
+// 4. Monotonic fencing: for `scope = fence_key ?? key`, let H be the highest accepted `fencing_token` (0 if none).
 //    - If `fencing_token < H`, reject with `StaleFence { current_fencing_token = H }` without mutating data or version.
 //    - If `fencing_token >= H` and the operation succeeds, atomically persist `H = max(H, fencing_token)`.
-// 4. Optimistic CAS conflicts (`CasConflict`) and stale fencing (`StaleFence`) are returned as typed union variants
+// 5. Optimistic CAS conflicts (`CasConflict`) and stale fencing (`StaleFence`) are returned as typed union variants
 //    so normal concurrency control does not pollute gRPC 5xx/error metrics or require trailer reflection.
 //    Transport/storage failures should return standard gRPC status codes (INVALID_ARGUMENT, UNAVAILABLE, INTERNAL, CANCELLED).
 service PersistenceService {
@@ -24,15 +28,20 @@ service PersistenceService {
 
   // Event-driven blocking read (`Persistence.waitAndRead`).
   //
-  // Server behavior:
-  // - Let `current_version` be `entry.version` if `key` exists, or unset (`null`) if `key` does not exist.
-  // - Compare `current_version` against `request.after_version` (unset means caller last saw `key` absent):
-  //   * If they differ, return `WaitAndReadResponse { entry }` immediately.
-  //   * If they are equal, suspend the RPC without polling until a committed Write or non-empty Append
-  //     changes `key`'s version, then return the updated `entry` (or unset if deleted).
-  // - Must never return an unchanged version on normal completion.
-  // - When the client aborts its `AbortSignal`, the gRPC call is cancelled (`ctx.Done()` in Go /
-  //   coroutine cancellation in grpc-kotlin); the client maps `CANCELLED` on an aborted signal to `undefined`.
+  // Mandatory race-free server algorithm (Kotlin / Go):
+  // 1. Subscribe FIRST: register the local/cross-Pod listener (e.g. Redis Pub/Sub / NATS / PG LISTEN)
+  //    for `key` BEFORE querying storage so a concurrent Write/Append cannot slip into the gap.
+  // 2. Verify snapshot: read authoritative storage for `key`. Let `current_version` be `entry.version`
+  //    if `key` exists, or unset (`null`) if absent. If `current_version != request.after_version`,
+  //    unregister the listener and return `WaitAndReadResponse { entry }` immediately.
+  // 3. Self-heal on broker reconnect: if the internal cross-Pod Pub/Sub connection drops and reconnects
+  //    while suspended, immediately re-run step 2 so notifications dropped during broker failover are caught.
+  // 4. Suspend until:
+  //    * listener fires -> re-read authoritative `entry`, verify version changed, and return `{ entry }`;
+  //    * `request.max_wait_ms` (if > 0) elapses -> return `{ timed_out = true }` cleanly before L7 proxy
+  //      idle timeouts (e.g. Envoy/ALB 60s), allowing the client adapter to re-issue `WaitAndRead`;
+  //    * client cancels the gRPC call (`ctx.Done()` in Go / coroutine cancellation in grpc-kotlin) ->
+  //      unregister listener and abort with `CANCELLED` (mapped to `undefined` when `signal.aborted`).
   rpc WaitAndRead(WaitAndReadRequest) returns (WaitAndReadResponse);
 
   // Atomic full-value replacement with optional CAS precondition and fencing (`Persistence.write`).
@@ -42,6 +51,15 @@ service PersistenceService {
   rpc Append(AppendRequest) returns (AppendResponse);
 
   // Explicit fencing barrier advancing high-water `fencing_token` without altering stored value (`Persistence.fence`).
+  rpc Fence(FenceRequest) returns (FenceResponse);
+}
+
+// Cache-backed storage implementing the same RPC semantics as PersistenceService.
+service CacheService {
+  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc WaitAndRead(WaitAndReadRequest) returns (WaitAndReadResponse);
+  rpc Write(WriteRequest) returns (WriteResponse);
+  rpc Append(AppendRequest) returns (AppendResponse);
   rpc Fence(FenceRequest) returns (FenceResponse);
 }
 
@@ -81,11 +99,21 @@ message WaitAndReadRequest {
   // Unset represents `afterVersion = null` (caller last observed `key` as absent).
   // Set represents `afterVersion = "<version>"` (caller already processed this exact version).
   optional string after_version = 2;
+
+  // Optional bounded server wait window in milliseconds (e.g. 25000ms under a 60s Envoy/ALB timeout).
+  // When elapsed without a version change, the server returns `WaitAndReadResponse { timed_out = true }`
+  // cleanly instead of holding an idle HTTP/2 stream past L7 gateway limits; the client gRPC adapter
+  // loops while `!signal.aborted`, which also re-verifies `after_version` against storage.
+  optional int64 max_wait_ms = 3;
 }
 
 message WaitAndReadResponse {
-  // Latest entry after version changed from `after_version` (unset if key transitioned from present to absent).
+  // Latest entry after version changed from `after_version` (unset if key transitioned from present to absent,
+  // or when `timed_out == true`).
   optional PersistenceEntry entry = 1;
+
+  // `true` when `max_wait_ms` expired without any version change (client adapter should retry if `!signal.aborted`).
+  bool timed_out = 2;
 }
 
 message WriteRequest {
